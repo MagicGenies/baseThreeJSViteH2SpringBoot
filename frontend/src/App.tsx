@@ -114,6 +114,14 @@ function App() {
   const cameraInputFocusedRef = useRef(false);
   const initialCameraDistanceRef = useRef<number | null>(null);
   const [zoomLevel, setZoomLevel] = useState<'high' | 'med' | 'low'>('high');
+  const [cockpitMode, setCockpitMode] = useState(false);
+  const [cockpitTargetBugId, setCockpitTargetBugId] = useState<string | null>(null);
+  const cockpitTargetBugIdRef = useRef<string | null>(null);
+  cockpitTargetBugIdRef.current = cockpitTargetBugId;
+  const cockpitEligibleBugSetRef = useRef<Set<string>>(new Set());
+  const cockpitEligibleBugOrderRef = useRef<string[]>([]);
+  const [cockpitEligibleCount, setCockpitEligibleCount] = useState(0);
+  const [ownedRoutingBugCount, setOwnedRoutingBugCount] = useState(0);
   const pfEnabledRef = useRef(false);
   const setPositionRef = useRef<((x: number, y: number, z: number) => void) | null>(null);
   const setRotationRef = useRef<((rx: number, ry: number, rz: number) => void) | null>(null);
@@ -164,6 +172,70 @@ function App() {
   const enqueueMessage = useCallback((text: string) => {
     typewriterQueueRef.current += text;
   }, []);
+
+  const markCockpitEligibleBug = useCallback((bugN: string) => {
+    const set = cockpitEligibleBugSetRef.current;
+    const order = cockpitEligibleBugOrderRef.current;
+    set.add(bugN);
+    const idx = order.indexOf(bugN);
+    if (idx >= 0) order.splice(idx, 1);
+    order.push(bugN);
+    setCockpitEligibleCount(set.size);
+  }, []);
+
+  const unmarkCockpitEligibleBug = useCallback((bugN: string) => {
+    const set = cockpitEligibleBugSetRef.current;
+    const order = cockpitEligibleBugOrderRef.current;
+    set.delete(bugN);
+    const idx = order.indexOf(bugN);
+    if (idx >= 0) order.splice(idx, 1);
+    setCockpitEligibleCount(set.size);
+  }, []);
+
+  const addOwnedRoutingBug = useCallback((bugN: string) => {
+    const set = myRoutingBugsRef.current;
+    set.add(bugN);
+    setOwnedRoutingBugCount(set.size);
+  }, []);
+
+  const removeOwnedRoutingBug = useCallback((bugN: string) => {
+    const set = myRoutingBugsRef.current;
+    set.delete(bugN);
+    setOwnedRoutingBugCount(set.size);
+  }, []);
+
+  const getLatestOwnedRoutingBug = useCallback((): string | null => {
+    const entries = Array.from(myRoutingBugsRef.current);
+    return entries.length > 0 ? entries[entries.length - 1] : null;
+  }, []);
+
+  const getLatestCockpitEligibleBug = useCallback((): string | null => {
+    const set = cockpitEligibleBugSetRef.current;
+    const order = cockpitEligibleBugOrderRef.current;
+    for (let i = order.length - 1; i >= 0; i--) {
+      const bugN = order[i];
+      if (set.has(bugN)) return bugN;
+    }
+    return null;
+  }, []);
+
+  const exitCockpitAndRestoreOverview = useCallback((reason?: string) => {
+    routingApiRef.current?.exitCockpitView(true);
+    setCockpitMode(false);
+    setCockpitTargetBugId(null);
+    setZoomLevel('high');
+    if (reason) enqueueMessage(reason);
+  }, [enqueueMessage]);
+
+  const enterCockpitForLatestRoute = useCallback(() => {
+    const bugN = getLatestCockpitEligibleBug() ?? getLatestOwnedRoutingBug() ?? 'bug1';
+    if (!getLatestCockpitEligibleBug() && !getLatestOwnedRoutingBug()) {
+      enqueueMessage('\n\nNo active dispatched route detected. Opening cockpit view on bug1.');
+    }
+    setCockpitTargetBugId(bugN);
+    setCockpitMode(true);
+    routingApiRef.current?.enterCockpitView(bugN);
+  }, [enqueueMessage, getLatestCockpitEligibleBug, getLatestOwnedRoutingBug]);
 
   useEffect(() => {
     // 340 words/minute ≈ 2040 chars/minute = 1 char every 29ms (2× the previous 170 wpm)
@@ -313,9 +385,9 @@ function App() {
         } else if (type === 'RoutingRequestGranted') {
           const bugN   = msg.bugN as string;
           const guid   = msg.guid as string;
-          const crewId = msg.crewId as string;
-          if (guid === guidRef.current) myRoutingBugsRef.current.add(bugN);
-          routingApiRef.current?.receiveRoutingGranted(bugN, crewId, guid);
+          if (guid === guidRef.current) addOwnedRoutingBug(bugN);
+          unmarkCockpitEligibleBug(bugN);
+          routingApiRef.current?.receiveRoutingGranted(bugN, msg.crewId as string, guid);
 
         } else if (type === 'AlreadyReserved') {
           const bugN = msg.bugN as string;
@@ -325,27 +397,40 @@ function App() {
           enqueueMessage('\n\nWARNING: A single user can only route (2) bugs at once.');
 
         } else if (type === 'ResponseToPlaceWaypoint') {
+          const bugN = msg.bugN as string;
+          const terminal = msg.terminal === true || msg.terminal === 'true';
           routingApiRef.current?.receiveWaypoint(
-            msg.bugN as string,
+            bugN,
             Number(msg.x), Number(msg.y), Number(msg.z),
-            msg.terminal === true || msg.terminal === 'true',
+            terminal,
             msg.crewId as string,
           );
+          if (terminal && (msg.guid === guidRef.current || myRoutingBugsRef.current.has(bugN))) {
+            markCockpitEligibleBug(bugN);
+          }
 
         } else if (type === 'ResponseToClearWaypoint') {
           routingApiRef.current?.receiveClearWaypoint(msg.bugN as string);
 
         } else if (type === 'ResponseToClearTerminalWaypoint') {
           const bugN = msg.bugN as string;
-          myRoutingBugsRef.current.delete(bugN);
+          removeOwnedRoutingBug(bugN);
+          unmarkCockpitEligibleBug(bugN);
           routingApiRef.current?.receiveClearTerminalWaypoint(bugN);
+          if (cockpitTargetBugIdRef.current === bugN) {
+            exitCockpitAndRestoreOverview();
+          }
 
         } else if (type === 'BugReservationReleased') {
           const bugN = msg.bugN as string;
-          myRoutingBugsRef.current.delete(bugN);
+          removeOwnedRoutingBug(bugN);
+          unmarkCockpitEligibleBug(bugN);
           const rx = msg.x != null ? Number(msg.x) : undefined;
           const rz = msg.z != null ? Number(msg.z) : undefined;
           routingApiRef.current?.receiveBugReleased(bugN, rx, rz);
+          if (cockpitTargetBugIdRef.current === bugN) {
+            exitCockpitAndRestoreOverview();
+          }
 
         } else if (type === 'BugPositionSync') {
           routingApiRef.current?.receiveBugPositionSync(
@@ -358,7 +443,10 @@ function App() {
           // Full route-state snapshot sent to this client when it first connects.
           const waypoints = (msg.waypoints as Array<{ x: number; y: number; z: number; terminal: boolean }>) ?? [];
           const syncGuid = msg.guid as string;
-          if (syncGuid === guidRef.current) myRoutingBugsRef.current.add(msg.bugN as string);
+          if (syncGuid === guidRef.current) {
+            addOwnedRoutingBug(msg.bugN as string);
+            if (waypoints.some((wp) => wp.terminal)) markCockpitEligibleBug(msg.bugN as string);
+          }
           routingApiRef.current?.receiveRouteStateSync(
             msg.bugN    as string,
             Number(msg.currentX),
@@ -624,7 +712,11 @@ function App() {
           const ws = wsRef.current;
           if (!ws || ws.readyState !== WebSocket.OPEN) return;
           ws.send(JSON.stringify({ type: 'CancelBugRoute', guid: guidRef.current, bugN, x, y, z }));
-          myRoutingBugsRef.current.delete(bugN);
+          removeOwnedRoutingBug(bugN);
+          unmarkCockpitEligibleBug(bugN);
+          if (cockpitTargetBugIdRef.current === bugN) {
+            exitCockpitAndRestoreOverview();
+          }
         },
         pageGuid: guidRef.current,
         routingApiRef,
@@ -637,7 +729,16 @@ function App() {
     );
     scene.start();
     return () => scene.dispose();
-  }, [onColorChange, onSelectionChange, onCameraChange, onHoverInfoChange]);
+  }, [
+    onColorChange,
+    onSelectionChange,
+    onCameraChange,
+    onHoverInfoChange,
+    addOwnedRoutingBug,
+    removeOwnedRoutingBug,
+    unmarkCockpitEligibleBug,
+    exitCockpitAndRestoreOverview,
+  ]);
 
   useEffect(() => {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -833,24 +934,25 @@ function App() {
           background: '#000',
         }}
       >
-        <div
-          style={{
-            width: CARDS_COLUMN_WIDTH,
-            flexShrink: 0,
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 8,
-            padding: 12,
-            color: '#fff',
-            textShadow: '0 0 4px #000',
-            fontSize: 14,
-            fontFamily: 'Courier, monospace',
-            boxSizing: 'border-box',
-            background: '#000',
-            overflow: 'visible',
-            minHeight: 0,
-          }}
-        >
+        {!cockpitMode && (
+          <div
+            style={{
+              width: CARDS_COLUMN_WIDTH,
+              flexShrink: 0,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+              padding: 12,
+              color: '#fff',
+              textShadow: '0 0 4px #000',
+              fontSize: 14,
+              fontFamily: 'Courier, monospace',
+              boxSizing: 'border-box',
+              background: '#000',
+              overflow: 'visible',
+              minHeight: 0,
+            }}
+          >
           {placementFacilityOn && (
             <button
               type="button"
@@ -1060,6 +1162,26 @@ function App() {
               >
                 Manual
               </button>
+              <button
+                type="button"
+                onClick={enterCockpitForLatestRoute}
+                title={
+                  cockpitEligibleCount === 0 && ownedRoutingBugCount === 0
+                    ? 'No active routed bug yet. Click to try cockpit view anyway.'
+                    : undefined
+                }
+                style={{
+                  padding: '4px 10px',
+                  fontSize: 12,
+                  borderRadius: 4,
+                  border: '1px solid #555',
+                  background: '#444',
+                  color: '#eee',
+                  cursor: 'pointer',
+                }}
+              >
+                Go to cockpit view
+              </button>
             </div>
           </div>
           <div
@@ -1090,7 +1212,8 @@ function App() {
               }}
             />
           </div>
-        </div>
+          </div>
+        )}
         <div
           style={{
             flex: '1 1 0',
@@ -1102,6 +1225,7 @@ function App() {
             zIndex: 0,
           }}
           onClick={() => {
+            if (cockpitMode) return;
             if (isRoutingRef.current) return;
             if (!hoverInfo?.label) return;
             const normalized = hoverInfo.label.split('\n')[0].trim();
@@ -1141,7 +1265,7 @@ function App() {
           ref={(el) => {
             if (!el) return;
             const rect = el.getBoundingClientRect();
-            const canvasRight = window.innerWidth - TEXT_PANEL_WIDTH;
+            const canvasRight = cockpitMode ? window.innerWidth : window.innerWidth - TEXT_PANEL_WIDTH;
             if (rect.right > canvasRight) {
               el.style.left = `${hoverInfo.screenX - rect.width - 12}px`;
             }
@@ -1179,19 +1303,20 @@ function App() {
         </div>
       )}
       </div>
-        <div
-          style={{
-            flex: '0 0 auto',
-            width: TEXT_PANEL_WIDTH,
-            position: 'relative',
-            zIndex: 1,
-            background: '#000',
-            display: 'flex',
-            flexDirection: 'column',
-            padding: 12,
-            boxSizing: 'border-box',
-          }}
-        >
+        {!cockpitMode && (
+          <div
+            style={{
+              flex: '0 0 auto',
+              width: TEXT_PANEL_WIDTH,
+              position: 'relative',
+              zIndex: 1,
+              background: '#000',
+              display: 'flex',
+              flexDirection: 'column',
+              padding: 12,
+              boxSizing: 'border-box',
+            }}
+          >
           <div
             style={{
               flex: 1,
@@ -1288,9 +1413,39 @@ function App() {
               </button>
             </div>
           </div>
-        </div>
+          </div>
+        )}
       </div>
-      {placementFacilityOn && (
+      {cockpitMode && (
+        <div
+          style={{
+            position: 'absolute',
+            top: 12,
+            left: 12,
+            zIndex: 2500,
+            display: 'flex',
+            gap: 8,
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => exitCockpitAndRestoreOverview()}
+            style={{
+              padding: '6px 12px',
+              fontSize: 12,
+              cursor: 'pointer',
+              background: 'rgba(20,20,20,0.9)',
+              color: '#eee',
+              border: '1px solid #555',
+              borderRadius: 4,
+              fontFamily: 'Courier, monospace',
+            }}
+          >
+            Exit cockpit view
+          </button>
+        </div>
+      )}
+      {placementFacilityOn && !cockpitMode && (
         <div
           style={{
             position: 'absolute',
@@ -1352,7 +1507,7 @@ function App() {
           </div>
         </div>
       )}
-      {placementFacilityOn && (
+      {placementFacilityOn && !cockpitMode && (
         <div
           style={{
             position: 'absolute',

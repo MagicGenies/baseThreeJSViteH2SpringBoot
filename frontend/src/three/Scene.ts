@@ -40,6 +40,11 @@ const BUG_WAYPOINT_ARRIVAL = 0.15;
 const GROUND_PLANE_Y = 0.1;
 /** Y-rotation offset so bug front (blue capsule) points toward waypoint; back (3x3 boxes) is opposite. */
 const BUG_FORWARD_Y_OFFSET = -Math.PI / 2;
+/** Cockpit view camera offsets (world units). */
+const COCKPIT_HEIGHT = 1.25;
+const COCKPIT_BACK_OFFSET = 0.7;
+const COCKPIT_LOOK_AHEAD = 6;
+const COCKPIT_PITCH_DEG = 20;
 /** Charge value for empty slot (drawn black). */
 const BATTERY_EMPTY = -1;
 /** Duration in seconds for facility failure sphere expansion (red then dull gray). */
@@ -158,6 +163,10 @@ export type RoutingApi = {
   receiveBugPositionSync: (bugN: string, x: number, z: number) => void;
   /** Starts the intro green strobe on all bugs. Call once when the first AST logs in. */
   startBugStrobes: () => void;
+  /** Enter cockpit-follow camera mode for a specific bug. */
+  enterCockpitView: (bugN: string) => void;
+  /** Exit cockpit-follow mode and optionally restore the overview-high camera. */
+  exitCockpitView: (restoreHigh: boolean) => void;
 };
 
 export type PlacementFacilityOptions = {
@@ -207,6 +216,20 @@ export class Scene {
   private referenceVehicleGroup: THREE.Group | null = null;
   private shinyPathGroup: THREE.Group | null = null;
   private readonly buggies = new Map<string, THREE.Group>();
+  /** Cockpit-follow camera mode state. */
+  private cockpitActive = false;
+  private cockpitBugId: string | null = null;
+  /** Snapshot of canonical top-down "High" overview camera set after map load. */
+  private overviewHighPreset:
+    | {
+        position: THREE.Vector3;
+        target: THREE.Vector3;
+        projection: 'Perspective' | 'Orthographic';
+        fov: number;
+        near: number;
+        far: number;
+      }
+    | null = null;
   /** Bug currently being given waypoints (has selection circle + connecting line). */
   private activeRoutingBugId: string | null = null;
 
@@ -917,6 +940,73 @@ export class Scene {
     };
   }
 
+  /** Stores the current camera as the canonical "High" overview preset. */
+  private captureOverviewHighPreset(): void {
+    const info = this.getCameraInfo();
+    this.overviewHighPreset = {
+      position: this.camera.position.clone(),
+      target: this.orbitControls.target.clone(),
+      projection: info.projection,
+      fov: info.fov,
+      near: this.camera.near,
+      far: this.camera.far,
+    };
+  }
+
+  /** Restores the camera to the saved overview-high preset, if available. */
+  private restoreOverviewHighPreset(): void {
+    if (!this.overviewHighPreset) return;
+    const p = this.overviewHighPreset;
+    this.setCamera({
+      projection: p.projection,
+      position: [p.position.x, p.position.y, p.position.z],
+      target: [p.target.x, p.target.y, p.target.z],
+      fov: p.fov,
+      near: p.near,
+      far: p.far,
+    });
+  }
+
+  /** Enables cockpit-follow mode for the given bug. */
+  private enterCockpitView(bugN: string): void {
+    if (!this.buggies.has(bugN)) return;
+    this.cockpitBugId = bugN;
+    this.cockpitActive = true;
+    this.mousePosition3D = null;
+  }
+
+  /** Disables cockpit mode and optionally restores the saved top-down high overview camera. */
+  private exitCockpitView(restoreHigh: boolean): void {
+    this.cockpitActive = false;
+    this.cockpitBugId = null;
+    if (restoreHigh) this.restoreOverviewHighPreset();
+  }
+
+  /** Updates camera position/target each frame while in cockpit mode. */
+  private updateCockpitCamera(): void {
+    if (!this.cockpitActive || !this.cockpitBugId) return;
+    const bug = this.buggies.get(this.cockpitBugId);
+    if (!bug) {
+      this.exitCockpitView(false);
+      return;
+    }
+
+    const bugPos = bug.getWorldPosition(new THREE.Vector3());
+    const heading = bug.rotation.y - BUG_FORWARD_Y_OFFSET;
+    const fwd = new THREE.Vector3(Math.sin(heading), 0, Math.cos(heading));
+    const camPos = bugPos.clone().addScaledVector(fwd, -COCKPIT_BACK_OFFSET);
+    camPos.y += COCKPIT_HEIGHT;
+
+    const pitchRad = (COCKPIT_PITCH_DEG * Math.PI) / 180;
+    const lookTarget = camPos.clone().addScaledVector(fwd, COCKPIT_LOOK_AHEAD);
+    lookTarget.y -= Math.tan(pitchRad) * COCKPIT_LOOK_AHEAD;
+
+    this.camera.position.copy(camPos);
+    this.orbitControls.target.copy(lookTarget);
+    this.camera.lookAt(lookTarget);
+    this.pfOptions?.onCameraChange?.(this.getCameraInfo());
+  }
+
   private emitSelectionChange(): void {
     if (!this.selectedObject || !this.pfOptions) return;
     const r = this.selectedObject.rotation;
@@ -1281,6 +1371,7 @@ export class Scene {
           const dist = this.mapHalfExtent / Math.tan(fovRad / 2);
           this.camera.position.set(center.x, dist, center.z);
           this.initialCameraDistance = dist;
+          this.captureOverviewHighPreset();
           if (this.pfOptions?.onCameraChange) {
             this.pfOptions.onCameraChange(this.getCameraInfo());
           }
@@ -1651,6 +1742,9 @@ export class Scene {
 
   private receiveClearTerminalWaypoint(bugN: string): void {
     this.clearBugWaypointState(bugN);
+    if (this.cockpitActive && this.cockpitBugId === bugN) {
+      this.exitCockpitView(true);
+    }
   }
 
   private receiveBugPositionSync(bugN: string, x: number, z: number): void {
@@ -1664,6 +1758,9 @@ export class Scene {
       if (bug) { bug.position.x = x; bug.position.z = z; }
     }
     this.clearBugWaypointState(bugN);
+    if (this.cockpitActive && this.cockpitBugId === bugN) {
+      this.exitCockpitView(true);
+    }
   }
 
   /**
@@ -2202,6 +2299,8 @@ export class Scene {
         receiveRouteStateSync:    this.receiveRouteStateSync.bind(this),
         receiveBugPositionSync:   this.receiveBugPositionSync.bind(this),
         startBugStrobes:          this.createBugStrobes.bind(this),
+        enterCockpitView:         this.enterCockpitView.bind(this),
+        exitCockpitView:          this.exitCockpitView.bind(this),
       };
     }
     this.loadAxisHelper();
@@ -2214,6 +2313,7 @@ export class Scene {
       this.rafId = requestAnimationFrame(loop);
       const dt = this.clock.getDelta();
       const pfOn = this.pfOptions?.getPFEnabled() ?? false;
+      const cockpitOn = this.cockpitActive;
       if (this.axisHelperGroup) {
         this.axisHelperGroup.visible = pfOn && (this.gKeyPending || this.dragMode !== null);
       }
@@ -2223,18 +2323,25 @@ export class Scene {
         this.initialCameraDistance > 0 &&
         dist > this.initialCameraDistance * 0.9 &&
         dist < this.initialCameraDistance * 1.1;
-      if (!pfOn) {
-        // PF off: no rotate/zoom. Pan only when zoomed in (Med/Low).
+      if (cockpitOn) {
         this.orbitControls.enableRotate = false;
         this.orbitControls.enableZoom = false;
-        this.orbitControls.enablePan = !zoomIsHigh;
+        this.orbitControls.enablePan = false;
+        this.orbitControls.enabled = false;
       } else {
-        // PF on: full orbit controls.
-        this.orbitControls.enableRotate = true;
-        this.orbitControls.enableZoom = true;
-        this.orbitControls.enablePan = true;
+        if (!pfOn) {
+          // PF off: no rotate/zoom. Pan only when zoomed in (Med/Low).
+          this.orbitControls.enableRotate = false;
+          this.orbitControls.enableZoom = false;
+          this.orbitControls.enablePan = !zoomIsHigh;
+        } else {
+          // PF on: full orbit controls.
+          this.orbitControls.enableRotate = true;
+          this.orbitControls.enableZoom = true;
+          this.orbitControls.enablePan = true;
+        }
+        this.orbitControls.enabled = !(pfOn && this.selectedObject !== null);
       }
-      this.orbitControls.enabled = !(pfOn && this.selectedObject !== null);
       this.orbitControls.update();
       // Clamp panning (PF off) so the ShinyPath map stays in view and
       // never shows black border on top/bottom, or more black on the sides
@@ -2287,6 +2394,7 @@ export class Scene {
         this.updateConnectingLine();
         this.updateBugAlongPath(dt);
       }
+      if (cockpitOn) this.updateCockpitCamera();
       const t = this.clock.getElapsedTime();
       this.cubeMesh.rotation.x = t * 0.2;
       this.cubeMesh.rotation.y = t * 0.3;
@@ -2306,6 +2414,8 @@ export class Scene {
 
   dispose(): void {
     this.disposed = true;
+    this.cockpitActive = false;
+    this.cockpitBugId = null;
     this.stopBugStrobes();
     this.clearWaypointState();
     this.removeDragAxisLine();
